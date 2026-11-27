@@ -54,6 +54,7 @@ This is a Next.js 15 App Router application that displays global company market 
 3. **API Endpoints**:
    - `app/api/companies/route.ts`: Query endpoint with search, sort, filter, pagination
    - `app/api/company/route.ts`: Lookup endpoint — fetch specific companies by symbol with optional field selection (`?symbols=AAPL,MSFT&fields=forwardPE,pctTo52WeekHigh`)
+     - The scraper dedupes listings by company name (one row per company, highest market cap wins — which class wins flips day to day for GOOG/GOOGL, BRK-A/BRK-B). Dropped symbols are written to `shareClassAliases` in companies.json, and this endpoint answers for them from the kept row with per-share fields price-scaled. foliotracker relies on this for its dual-class holdings.
    - `app/api/scrape/route.ts`: Legacy/manual scrape endpoint (not used by scheduled automation)
 
 4. **Frontend**: Server-rendered page with client-side interactivity

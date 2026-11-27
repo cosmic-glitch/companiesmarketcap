@@ -28,7 +28,7 @@ import axios from "axios";
 import fs from "fs";
 import path from "path";
 import { put } from "@vercel/blob";
-import { DatabaseCompany } from "../lib/types";
+import { DatabaseCompany, ShareClassAlias } from "../lib/types";
 import { detectDataQualityIssues, DATA_QUALITY_ISSUE_CODES } from "../lib/data-quality";
 
 // Load from .env.local if present
@@ -1018,12 +1018,16 @@ async function processSymbolsBatch(
   return results;
 }
 
-// Deduplicate symbols by company name, keeping the highest market cap symbol per name
+// Deduplicate symbols by company name, keeping the highest market cap symbol
+// per name. Dual-class companies (GOOG/GOOGL, BRK-A/BRK-B) often report
+// near-identical market caps, so the kept class flips between runs; each
+// dropped symbol is therefore returned as an alias of the kept one so the
+// lookup API can still answer for it (see ShareClassAlias).
 function deduplicateByName(
   symbols: string[],
   quotes: Map<string, FMPQuote>,
   profiles: Map<string, FMPProfile>
-): string[] {
+): { symbols: string[]; aliases: Record<string, ShareClassAlias> } {
   // Normalize company name for grouping: lowercase, strip suffixes like "Inc", "Corp", "Ltd", etc.
   function normalizeName(name: string): string {
     return name
@@ -1049,6 +1053,7 @@ function deduplicateByName(
   // For groups with multiple symbols, keep only the one with highest market cap
   const kept = new Set<string>();
   const removed: string[] = [];
+  const aliases: Record<string, ShareClassAlias> = {};
   for (const [name, group] of nameGroups) {
     if (group.length === 1) {
       kept.add(group[0]);
@@ -1057,13 +1062,18 @@ function deduplicateByName(
     // Sort by market cap descending, pick the winner
     group.sort((a, b) => (quotes.get(b)?.marketCap || 0) - (quotes.get(a)?.marketCap || 0));
     kept.add(group[0]);
+    const keptPrice = quotes.get(group[0])?.price;
     for (let i = 1; i < group.length; i++) {
       removed.push(group[i]);
+      const droppedPrice = quotes.get(group[i])?.price;
+      if (keptPrice && keptPrice > 0 && droppedPrice && droppedPrice > 0) {
+        aliases[group[i]] = { symbol: group[0], priceRatio: droppedPrice / keptPrice };
+      }
     }
     console.log(`  Dedup: keeping ${group[0]} for "${name}" (dropped: ${group.slice(1).join(", ")})`);
   }
 
-  return symbols.filter(s => kept.has(s));
+  return { symbols: symbols.filter(s => kept.has(s)), aliases };
 }
 
 // Global start time for elapsed time tracking
@@ -1073,6 +1083,7 @@ let globalStartTime = Date.now();
 async function runFMPScraper(): Promise<{
   companies: DatabaseCompany[];
   lastUpdated: string;
+  shareClassAliases: Record<string, ShareClassAlias>;
 }> {
   console.log("\n========================================");
   console.log("  FMP Unified Scraper");
@@ -1102,7 +1113,7 @@ async function runFMPScraper(): Promise<{
   console.log(`  Got profiles for ${profiles.size} symbols\n`);
 
   // Step 3.5: Deduplicate symbols by company name (keep highest market cap)
-  const dedupedSymbols = deduplicateByName(validSymbols, quotes, profiles);
+  const { symbols: dedupedSymbols, aliases: dedupAliases } = deduplicateByName(validSymbols, quotes, profiles);
   console.log(`Symbols after dedup: ${dedupedSymbols.length} (removed ${validSymbols.length - dedupedSymbols.length})\n`);
 
   // Step 4: Fetch FX rates for currency conversion
@@ -1364,9 +1375,17 @@ async function runFMPScraper(): Promise<{
   console.log(`With net debt:          ${stats.withNetDebt} (${Math.round((stats.withNetDebt / stats.total) * 100)}%)`);
   console.log(`\nDuration: ${duration} minutes`);
 
+  // Only alias to symbols that made it into the dataset.
+  const keptSymbols = new Set(dbCompanies.map((c) => c.symbol));
+  const shareClassAliases = Object.fromEntries(
+    Object.entries(dedupAliases).filter(([, a]) => keptSymbols.has(a.symbol))
+  );
+  console.log(`Share-class aliases: ${Object.keys(shareClassAliases).length}`);
+
   return {
     companies: dbCompanies,
     lastUpdated: timestamp,
+    shareClassAliases,
   };
 }
 
@@ -2007,6 +2026,15 @@ function parseArgs(): { only?: PartialUpdateType } {
   return {};
 }
 
+function readExistingShareClassAliases(): Record<string, ShareClassAlias> {
+  const jsonPath = path.join(process.cwd(), "data", "companies.json");
+  try {
+    return JSON.parse(fs.readFileSync(jsonPath, "utf-8")).shareClassAliases ?? {};
+  } catch {
+    return {};
+  }
+}
+
 // Main function for CLI
 async function main() {
   if (!FMP_API_KEY) {
@@ -2018,8 +2046,9 @@ async function main() {
   const args = parseArgs();
 
   // Run either partial update or full scrape
-  const { companies, lastUpdated } = args.only
-    ? await runPartialUpdate(args.only)
+  // Partial updates don't re-run the dedup, so they carry the existing aliases forward.
+  const { companies, lastUpdated, shareClassAliases } = args.only
+    ? { ...(await runPartialUpdate(args.only)), shareClassAliases: readExistingShareClassAliases() }
     : await runFMPScraper();
 
   // Tag every row with detected data-quality issues. Recomputed on every write
@@ -2043,6 +2072,7 @@ async function main() {
     companies,
     lastUpdated,
     exportedAt: lastUpdated,
+    shareClassAliases,
   };
 
   // Ensure data directory exists

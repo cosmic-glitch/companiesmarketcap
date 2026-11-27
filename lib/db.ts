@@ -1,6 +1,6 @@
 import path from "path";
 import fs from "fs";
-import { Company, DatabaseCompany, CompaniesQueryParams, PriceQuote, PresetConfig } from "./types";
+import { Company, DatabaseCompany, CompaniesQueryParams, PriceQuote, PresetConfig, ShareClassAlias } from "./types";
 import { detectDataQualityIssues } from "./data-quality";
 
 const jsonPath = path.join(process.cwd(), "data", "companies.json");
@@ -11,6 +11,8 @@ interface JsonData {
   companies: DatabaseCompany[];
   lastUpdated: string | null;
   exportedAt: string;
+  // Dropped share class → kept sibling (written by the scraper's dedup).
+  shareClassAliases?: Record<string, ShareClassAlias>;
 }
 
 function calculatePctTo52WeekHigh(price: number | null, week52High: number | null): number | null {
@@ -589,13 +591,40 @@ export async function getCompanyBySymbol(symbol: string): Promise<Company | null
 }
 
 // Get multiple companies by symbols (case-insensitive)
+// Re-express a company's row as one of its other share classes: per-share
+// fields scale by the price ratio; company-level figures and price-based
+// ratios (PE, % to 52w high, growth) are unchanged by construction.
+function asShareClass(company: Company, symbol: string, priceRatio: number): Company {
+  const scale = (v: number | null) => (v == null ? null : v * priceRatio);
+  return {
+    ...company,
+    symbol,
+    price: scale(company.price),
+    week52High: scale(company.week52High),
+    ttmEPS: scale(company.ttmEPS),
+    forwardEPS: scale(company.forwardEPS),
+    forwardEPSNext: scale(company.forwardEPSNext),
+    forwardEPSNext2: scale(company.forwardEPSNext2),
+    epsAnnual: company.epsAnnual?.map((e) => ({ ...e, eps: e.eps * priceRatio })) ?? null,
+  };
+}
+
 export async function getCompaniesBySymbols(symbols: string[]): Promise<Map<string, Company>> {
   const jsonData = await loadJsonDataAsync();
-  const symbolSet = new Set(symbols.map((s) => s.toUpperCase()));
+  const rowsBySymbol = new Map(jsonData.companies.map((row) => [row.symbol.toUpperCase(), row]));
+  const aliases = jsonData.shareClassAliases ?? {};
   const result = new Map<string, Company>();
-  for (const row of jsonData.companies) {
-    if (symbolSet.has(row.symbol.toUpperCase())) {
+  for (const requested of new Set(symbols.map((s) => s.toUpperCase()))) {
+    const row = rowsBySymbol.get(requested);
+    if (row) {
       result.set(row.symbol, dbRowToCompany(row));
+      continue;
+    }
+    // A share class the dedup dropped: answer from the kept sibling.
+    const alias = aliases[requested];
+    const keptRow = alias && rowsBySymbol.get(alias.symbol.toUpperCase());
+    if (alias && keptRow) {
+      result.set(requested, asShareClass(dbRowToCompany(keptRow), requested, alias.priceRatio));
     }
   }
   return result;
