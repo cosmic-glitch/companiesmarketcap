@@ -1,5 +1,6 @@
 import { put } from "@vercel/blob";
 import { runFMPScraper } from "@/scripts/fmp-scraper";
+import { assignRanks, markDuplicateListings } from "@/lib/listings";
 
 export const maxDuration = 300; // Allow up to 5 minutes for FMP API fetching
 
@@ -19,6 +20,8 @@ export async function GET(request: Request) {
     console.log("Starting FMP scraper...");
     const { companies, lastUpdated } = await runFMPScraper();
     console.log(`FMP scraper complete: ${companies.length} companies`);
+    markDuplicateListings(companies);
+    assignRanks(companies);
 
     if (companies.length === 0) {
       throw new Error("No companies returned from FMP scraper");

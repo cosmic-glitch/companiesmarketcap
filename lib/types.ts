@@ -9,17 +9,6 @@ export interface PriceQuote {
   yearHigh: number | null;
 }
 
-// A share class (or other same-company listing) that the scraper's name
-// dedup dropped in favour of a sibling. `/api/company` still answers for it
-// from the sibling's row, so callers holding either class (GOOG/GOOGL,
-// BRK-A/BRK-B) get data no matter which one the dedup kept that day.
-// priceRatio = this listing's price / the kept listing's price at scrape time;
-// per-share fields scale by it, so price-based ratios (PE) carry over as-is.
-export interface ShareClassAlias {
-  symbol: string;
-  priceRatio: number;
-}
-
 // Company data types
 export interface Company {
   symbol: string;
@@ -185,4 +174,12 @@ export interface DatabaseCompany {
   industry?: string | null;
   last_updated: string;
   data_quality_issues?: string[] | null; // optional for backward compat with rows scraped before this field existed
+  // Listing metadata for picking one row per company (see lib/listings.ts).
+  // Optional: rows scraped before these existed lack them.
+  cik?: string | null;
+  average_volume?: number | null;
+  last_trade_at?: string | null;
+  // Set on a listing that is not the company's displayed row; hidden from the
+  // table but still served by /api/company.
+  duplicate_of?: string | null;
 }

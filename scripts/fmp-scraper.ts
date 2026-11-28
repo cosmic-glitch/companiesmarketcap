@@ -28,7 +28,8 @@ import axios from "axios";
 import fs from "fs";
 import path from "path";
 import { put } from "@vercel/blob";
-import { DatabaseCompany, ShareClassAlias } from "../lib/types";
+import { DatabaseCompany } from "../lib/types";
+import { assignRanks, markDuplicateListings } from "../lib/listings";
 import { detectDataQualityIssues, DATA_QUALITY_ISSUE_CODES } from "../lib/data-quality";
 
 // Load from .env.local if present
@@ -244,6 +245,11 @@ let rateLimitCooldownUntil = 0;
 // but all other FMP data endpoints (quote, profile, income, ratios, growth, estimates) work for.
 // Format: symbol, // #rank Name ($marketCap, Country)
 const SUPPLEMENTAL_SYMBOLS: string[] = [
+  // Every class of the dual-class companies foliotracker holds. The screener
+  // returns only one Alphabet class at a time (GOOG until ~Nov 2026, then only
+  // GOOGL), which left the other with no row at all. Listed here so both are
+  // always fetched; markDuplicateListings picks which one the table shows.
+  "GOOG", "GOOGL", "BRK-A", "BRK-B",
   // SKHY exception: the real NASDAQ ADR line (IPO'd 2026-07-10). quote+profile
   // resolve, but fundamentals endpoints all return [] for now, so this row ships
   // with null financials until FMP backfills. The screener returns the
@@ -406,6 +412,7 @@ interface FMPQuote {
   changePercentage: number;
   marketCap: number;
   yearHigh?: number;
+  timestamp?: number; // last trade, unix seconds
 }
 
 interface FMPProfile {
@@ -415,6 +422,8 @@ interface FMPProfile {
   sector: string;
   industry: string;
   price: number;
+  cik?: string | null;
+  averageVolume?: number | null;
 }
 
 interface FMPIncomeStatement {
@@ -481,6 +490,9 @@ interface FMPBalanceSheet {
 interface CompanyData {
   symbol: string;
   name: string;
+  cik: string | null;
+  averageVolume: number | null;
+  lastTradeAt: string | null;
   country: string;
   sector: string;
   industry: string;
@@ -1018,64 +1030,6 @@ async function processSymbolsBatch(
   return results;
 }
 
-// Deduplicate symbols by company name, keeping the highest market cap symbol
-// per name. Dual-class companies (GOOG/GOOGL, BRK-A/BRK-B) often report
-// near-identical market caps, so the kept class flips between runs; each
-// dropped symbol is therefore returned as an alias of the kept one so the
-// lookup API can still answer for it (see ShareClassAlias).
-function deduplicateByName(
-  symbols: string[],
-  quotes: Map<string, FMPQuote>,
-  profiles: Map<string, FMPProfile>
-): { symbols: string[]; aliases: Record<string, ShareClassAlias> } {
-  // Normalize company name for grouping: lowercase, strip suffixes like "Inc", "Corp", "Ltd", etc.
-  function normalizeName(name: string): string {
-    return name
-      .toLowerCase()
-      .replace(/[,.]|'s\b/g, "")
-      .replace(/\b(inc|corp|corporation|ltd|limited|plc|sa|se|nv|ag|co|group|holdings|holding|class [a-z])\b/g, "")
-      .replace(/\s+/g, " ")
-      .trim();
-  }
-
-  // Group symbols by normalized name
-  const nameGroups = new Map<string, string[]>();
-  for (const symbol of symbols) {
-    const profile = profiles.get(symbol);
-    const quote = quotes.get(symbol);
-    const rawName = profile?.companyName || quote?.name || symbol;
-    const normalized = normalizeName(rawName);
-    const group = nameGroups.get(normalized) || [];
-    group.push(symbol);
-    nameGroups.set(normalized, group);
-  }
-
-  // For groups with multiple symbols, keep only the one with highest market cap
-  const kept = new Set<string>();
-  const removed: string[] = [];
-  const aliases: Record<string, ShareClassAlias> = {};
-  for (const [name, group] of nameGroups) {
-    if (group.length === 1) {
-      kept.add(group[0]);
-      continue;
-    }
-    // Sort by market cap descending, pick the winner
-    group.sort((a, b) => (quotes.get(b)?.marketCap || 0) - (quotes.get(a)?.marketCap || 0));
-    kept.add(group[0]);
-    const keptPrice = quotes.get(group[0])?.price;
-    for (let i = 1; i < group.length; i++) {
-      removed.push(group[i]);
-      const droppedPrice = quotes.get(group[i])?.price;
-      if (keptPrice && keptPrice > 0 && droppedPrice && droppedPrice > 0) {
-        aliases[group[i]] = { symbol: group[0], priceRatio: droppedPrice / keptPrice };
-      }
-    }
-    console.log(`  Dedup: keeping ${group[0]} for "${name}" (dropped: ${group.slice(1).join(", ")})`);
-  }
-
-  return { symbols: symbols.filter(s => kept.has(s)), aliases };
-}
-
 // Global start time for elapsed time tracking
 let globalStartTime = Date.now();
 
@@ -1083,7 +1037,6 @@ let globalStartTime = Date.now();
 async function runFMPScraper(): Promise<{
   companies: DatabaseCompany[];
   lastUpdated: string;
-  shareClassAliases: Record<string, ShareClassAlias>;
 }> {
   console.log("\n========================================");
   console.log("  FMP Unified Scraper");
@@ -1112,42 +1065,41 @@ async function runFMPScraper(): Promise<{
   const profiles = await fetchBatchProfiles(validSymbols);
   console.log(`  Got profiles for ${profiles.size} symbols\n`);
 
-  // Step 3.5: Deduplicate symbols by company name (keep highest market cap)
-  const { symbols: dedupedSymbols, aliases: dedupAliases } = deduplicateByName(validSymbols, quotes, profiles);
-  console.log(`Symbols after dedup: ${dedupedSymbols.length} (removed ${validSymbols.length - dedupedSymbols.length})\n`);
+  // Every listing is fetched in full; one row per company is picked for the
+  // table at write time (markDuplicateListings in main).
 
   // Step 4: Fetch FX rates for currency conversion
   const fxRates = await fetchFXRates();
 
   // Step 5: Fetch individual data (income statements, ratios, growth, estimates)
   console.log("Fetching quarterly income statements...");
-  const incomeStatements = await processSymbolsBatch(dedupedSymbols, fetchQuarterlyIncome, "Income statements");
+  const incomeStatements = await processSymbolsBatch(validSymbols, fetchQuarterlyIncome, "Income statements");
   console.log(`  Got income statements for ${incomeStatements.size} symbols\n`);
 
   console.log("Fetching annual income statements (10 years)...");
-  const annualIncome = await processSymbolsBatch(dedupedSymbols, fetchAnnualIncome, "Annual income");
+  const annualIncome = await processSymbolsBatch(validSymbols, fetchAnnualIncome, "Annual income");
   console.log(`  Got annual income for ${annualIncome.size} symbols\n`);
 
   console.log("Fetching ratios TTM...");
-  const ratios = await processSymbolsBatch(dedupedSymbols, fetchRatiosTTM, "Ratios TTM");
+  const ratios = await processSymbolsBatch(validSymbols, fetchRatiosTTM, "Ratios TTM");
   console.log(`  Got ratios for ${ratios.size} symbols\n`);
 
   console.log("Fetching financial growth...");
-  const growth = await processSymbolsBatch(dedupedSymbols, fetchFinancialGrowth, "Financial growth");
+  const growth = await processSymbolsBatch(validSymbols, fetchFinancialGrowth, "Financial growth");
   console.log(`  Got growth data for ${growth.size} symbols\n`);
 
   console.log("Fetching analyst estimates...");
-  const estimates = await processSymbolsBatch(dedupedSymbols, fetchAnalystEstimates, "Analyst estimates");
+  const estimates = await processSymbolsBatch(validSymbols, fetchAnalystEstimates, "Analyst estimates");
   console.log(`  Got estimates for ${estimates.size} symbols\n`);
 
   console.log("Fetching quarterly cash-flow statements...");
-  const cashFlows = await processSymbolsBatch(dedupedSymbols, fetchQuarterlyCashFlow, "Cash flow");
+  const cashFlows = await processSymbolsBatch(validSymbols, fetchQuarterlyCashFlow, "Cash flow");
   console.log(`  Got cash flow for ${cashFlows.size} symbols\n`);
 
   // Annual cash-flow fallback — only for symbols whose quarterly series isn't a
   // clean TTM (semi-annual reporters, short-history listings). For everyone else
   // the quarterly sum is correct, so we skip the extra fetch.
-  const symbolsNeedingAnnualCf = dedupedSymbols.filter((symbol) => {
+  const symbolsNeedingAnnualCf = validSymbols.filter((symbol) => {
     const cf = cashFlows.get(symbol) as { statements: FMPCashFlowStatement[] } | undefined;
     return !cf || !hasValidTtmQuarters(cf.statements);
   });
@@ -1156,14 +1108,14 @@ async function runFMPScraper(): Promise<{
   console.log(`  Got annual cash flow for ${annualCashFlows.size} symbols\n`);
 
   console.log("Fetching latest balance sheets...");
-  const balanceSheets = await processSymbolsBatch(dedupedSymbols, fetchLatestBalanceSheet, "Balance sheet");
+  const balanceSheets = await processSymbolsBatch(validSymbols, fetchLatestBalanceSheet, "Balance sheet");
   console.log(`  Got balance sheets for ${balanceSheets.size} symbols\n`);
 
   // Step 6: Build company data
   console.log("Building company data...");
   const companies: CompanyData[] = [];
 
-  for (const symbol of dedupedSymbols) {
+  for (const symbol of validSymbols) {
     const quote = quotes.get(symbol);
     const profile = profiles.get(symbol);
     const incomeResult = incomeStatements.get(symbol) as { statements: FMPIncomeStatement[]; reportedCurrency: string } | undefined;
@@ -1246,6 +1198,9 @@ async function runFMPScraper(): Promise<{
     companies.push({
       symbol,
       name: profile?.companyName || quote.name || symbol,
+      cik: profile?.cik || null,
+      averageVolume: profile?.averageVolume ?? null,
+      lastTradeAt: quote.timestamp ? new Date(quote.timestamp * 1000).toISOString() : null,
       country: profile?.country || "US",
       sector: profile?.sector || "",
       industry: profile?.industry || "",
@@ -1323,6 +1278,9 @@ async function runFMPScraper(): Promise<{
     country: c.country,
     sector: c.sector,
     industry: c.industry,
+    cik: c.cik,
+    average_volume: c.averageVolume,
+    last_trade_at: c.lastTradeAt,
     last_updated: timestamp,
   }));
 
@@ -1375,17 +1333,9 @@ async function runFMPScraper(): Promise<{
   console.log(`With net debt:          ${stats.withNetDebt} (${Math.round((stats.withNetDebt / stats.total) * 100)}%)`);
   console.log(`\nDuration: ${duration} minutes`);
 
-  // Only alias to symbols that made it into the dataset.
-  const keptSymbols = new Set(dbCompanies.map((c) => c.symbol));
-  const shareClassAliases = Object.fromEntries(
-    Object.entries(dedupAliases).filter(([, a]) => keptSymbols.has(a.symbol))
-  );
-  console.log(`Share-class aliases: ${Object.keys(shareClassAliases).length}`);
-
   return {
     companies: dbCompanies,
     lastUpdated: timestamp,
-    shareClassAliases,
   };
 }
 
@@ -2026,15 +1976,6 @@ function parseArgs(): { only?: PartialUpdateType } {
   return {};
 }
 
-function readExistingShareClassAliases(): Record<string, ShareClassAlias> {
-  const jsonPath = path.join(process.cwd(), "data", "companies.json");
-  try {
-    return JSON.parse(fs.readFileSync(jsonPath, "utf-8")).shareClassAliases ?? {};
-  } catch {
-    return {};
-  }
-}
-
 // Main function for CLI
 async function main() {
   if (!FMP_API_KEY) {
@@ -2046,10 +1987,18 @@ async function main() {
   const args = parseArgs();
 
   // Run either partial update or full scrape
-  // Partial updates don't re-run the dedup, so they carry the existing aliases forward.
-  const { companies, lastUpdated, shareClassAliases } = args.only
-    ? { ...(await runPartialUpdate(args.only)), shareClassAliases: readExistingShareClassAliases() }
+  const { companies, lastUpdated } = args.only
+    ? await runPartialUpdate(args.only)
     : await runFMPScraper();
+
+  // One displayed row per company; re-run on every write (partial updates
+  // included) so the pick and the ranks reflect the stored values.
+  const listingGroups = markDuplicateListings(companies);
+  assignRanks(companies);
+  console.log(`\nListings: ${companies.length} rows, ${companies.filter((c) => !c.duplicate_of).length} companies shown`);
+  for (const g of listingGroups) {
+    console.log(`  Showing ${g.displayed} (also served: ${g.others.join(", ")})`);
+  }
 
   // Tag every row with detected data-quality issues. Recomputed on every write
   // (including partial updates) so flags reflect the current stored values.
@@ -2072,7 +2021,6 @@ async function main() {
     companies,
     lastUpdated,
     exportedAt: lastUpdated,
-    shareClassAliases,
   };
 
   // Ensure data directory exists
